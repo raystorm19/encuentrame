@@ -278,12 +278,10 @@ jobs:
                   const val CHANNEL = "encuentrame"
                   const val CHANNEL_ALARM = "alarma"
 
-                  // Frases que activan la alarma (minúsculas y SIN acentos).
-                  val KEYWORDS = listOf("donde estas", "encuentrame")
-
-                  // Frases que el reconocedor busca (con y sin acento) y "[unk]" para todo lo demás.
-                  const val GRAMMAR =
-                      "[\"donde estas\", \"dónde estás\", \"encuentrame\", \"encuéntrame\", \"[unk]\"]"
+                  // Confianza mínima (0.0 a 1.0) para aceptar las palabras clave.
+                  // Si se activa sola con otras palabras, súbela (0.85, 0.9).
+                  // Si no se activa cuando la dices, bájala (0.5, 0.6).
+                  const val UMBRAL = 0.7
 
                   const val RING_MAX_MS = 120_000L  // la alarma se apaga sola a los 2 min
 
@@ -379,7 +377,8 @@ jobs:
                   val m = model ?: return
                   if (!running || speech != null || ringing) return
                   try {
-                      val r = Recognizer(m, 16000.0f, GRAMMAR)
+                      val r = Recognizer(m, 16000.0f)
+                      r.setWords(true)
                       rec = r
                       speech = SpeechService(r, 16000.0f)
                       speech?.startListening(listener)
@@ -404,22 +403,41 @@ jobs:
                       ""
                   }
 
-              private fun coincide(t: String): Boolean {
-                  val n = Normalizer.normalize(t.lowercase(), Normalizer.Form.NFD)
-                      .replace(Regex("\\p{M}"), "")
-                  return KEYWORDS.any { n.contains(it) }
+              private fun norm(s: String): String =
+                  Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD).replace(Regex("\\p{M}"), "")
+
+              // Solo cuenta si las palabras clave se oyen completas y con buena confianza
+              private fun coincide(json: String?): Boolean {
+                  val arr = try {
+                      JSONObject(json ?: "{}").optJSONArray("result")
+                  } catch (e: Exception) {
+                      null
+                  }
+                  if (arr == null) return false
+                  val pal = ArrayList<String>()
+                  val conf = ArrayList<Double>()
+                  for (i in 0 until arr.length()) {
+                      val o = arr.getJSONObject(i)
+                      pal.add(norm(o.optString("word")))
+                      conf.add(o.optDouble("conf", 0.0))
+                  }
+                  for (i in pal.indices) {
+                      val ok = conf[i] >= UMBRAL
+                      val sig = i + 1 < pal.size
+                      if (pal[i] == "encuentrame" && ok) return true
+                      if (pal[i] == "encuentra" && ok && sig && pal[i + 1] == "me" && conf[i + 1] >= UMBRAL) return true
+                      if (pal[i] == "donde" && ok && sig && pal[i + 1] == "estas" && conf[i + 1] >= UMBRAL) return true
+                  }
+                  return false
               }
 
               private val listener = object : RecognitionListener {
-                  override fun onPartialResult(hypothesis: String?) {
-                      val t = texto(hypothesis, "partial")
-                      if (coincide(t)) ring("parcial: $t")
-                  }
+                  override fun onPartialResult(hypothesis: String?) {}
 
                   override fun onResult(hypothesis: String?) {
                       val t = texto(hypothesis, "text")
-                      if (t.isNotEmpty() && t != "[unk]") report("Oí: $t")
-                      if (coincide(t)) ring("final: $t")
+                      if (t.isNotEmpty()) report("Oí: $t")
+                      if (coincide(hypothesis)) ring("final: $t")
                   }
 
                   override fun onFinalResult(hypothesis: String?) {}
