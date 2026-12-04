@@ -304,6 +304,8 @@ jobs:
               private val handler = Handler(Looper.getMainLooper())
               private var model: Model? = null
               private var speech: SpeechService? = null
+              private var rec: Recognizer? = null
+              private var ignorarHasta = 0L
               private var player: MediaPlayer? = null
               private var running = false
               private var ringing = false
@@ -375,16 +377,24 @@ jobs:
 
               private fun iniciarEscucha() {
                   val m = model ?: return
-                  if (!running || speech != null) return
+                  if (!running || speech != null || ringing) return
                   try {
-                      val rec = Recognizer(m, 16000.0f, GRAMMAR)
-                      speech = SpeechService(rec, 16000.0f)
+                      val r = Recognizer(m, 16000.0f, GRAMMAR)
+                      rec = r
+                      speech = SpeechService(r, 16000.0f)
                       speech?.startListening(listener)
-                      if (ringing) speech?.setPause(true)
                       report("Escuchando…")
                   } catch (e: Exception) {
                       report("Error al iniciar: ${e.message}")
                   }
+              }
+
+              private fun detenerEscucha() {
+                  try { speech?.stop() } catch (e: Exception) { }
+                  try { speech?.shutdown() } catch (e: Exception) { }
+                  speech = null
+                  try { rec?.close() } catch (e: Exception) { }
+                  rec = null
               }
 
               private fun texto(json: String?, clave: String): String =
@@ -425,9 +435,10 @@ jobs:
 
               private fun ring(why: String = "") {
                   if (ringing) return
+                  if (System.currentTimeMillis() < ignorarHasta) return
                   ringing = true
                   report("ALARMA por -> $why")
-                  speech?.setPause(true)
+                  detenerEscucha()
 
                   val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                   am.setStreamVolume(
@@ -491,16 +502,15 @@ jobs:
                   @Suppress("DEPRECATION")
                   (getSystemService(Context.VIBRATOR_SERVICE) as Vibrator).cancel()
                   getSystemService(NotificationManager::class.java).cancel(2)
-                  handler.postDelayed({ speech?.setPause(false) }, 1000)
+                  ignorarHasta = System.currentTimeMillis() + 3000
+                  handler.postDelayed({ iniciarEscucha() }, 1500)
               }
 
               override fun onDestroy() {
                   running = false
                   ringing = false
                   handler.removeCallbacksAndMessages(null)
-                  try { speech?.stop() } catch (e: Exception) { }
-                  try { speech?.shutdown() } catch (e: Exception) { }
-                  speech = null
+                  detenerEscucha()
                   try { model?.close() } catch (e: Exception) { }
                   model = null
                   player?.run { runCatching { stop() }; release() }
