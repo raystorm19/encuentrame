@@ -102,6 +102,8 @@ jobs:
 
           class MainActivity : Activity() {
 
+              private lateinit var estado: TextView
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
@@ -125,10 +127,26 @@ jobs:
                           stopService(Intent(this@MainActivity, FindService::class.java))
                       }
                   }
+                  estado = TextView(this).apply {
+                      textSize = 14f
+                      setPadding(0, 32, 0, 0)
+                  }
                   layout.addView(info)
                   layout.addView(start)
                   layout.addView(stop)
+                  layout.addView(estado)
                   setContentView(layout)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  estado.text = FindService.textoLog()
+                  FindService.listenerUi = { t -> runOnUiThread { estado.text = t } }
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  FindService.listenerUi = null
               }
 
               private fun pedirPermisosYEmpezar() {
@@ -199,6 +217,19 @@ jobs:
 
                   const val LANGUAGE = "es-MX"      // cámbialo si quieres: "es-ES", "es-AR"...
                   const val RING_MAX_MS = 120_000L  // la alarma se apaga sola a los 2 min
+
+                  // Registro que se muestra en pantalla para ver qué está pasando
+                  private val log = ArrayDeque<String>()
+                  var listenerUi: ((String) -> Unit)? = null
+
+                  fun report(msg: String) {
+                      if (log.lastOrNull() == msg) return
+                      log.addLast(msg)
+                      while (log.size > 8) log.removeFirst()
+                      listenerUi?.invoke(textoLog())
+                  }
+
+                  fun textoLog(): String = log.joinToString("\n")
               }
 
               private val handler = Handler(Looper.getMainLooper())
@@ -281,6 +312,7 @@ jobs:
                       return
                   }
                   muteBeep()
+                  report("Escuchando…")
                   recognizer?.destroy()
                   recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                       setRecognitionListener(listener)
@@ -297,6 +329,9 @@ jobs:
                   handler.postDelayed({ listen() }, delay)
               }
 
+              private fun primero(b: Bundle?): String =
+                  b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+
               private fun matches(b: Bundle?): Boolean {
                   val list = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return false
                   return list.any { raw ->
@@ -308,13 +343,18 @@ jobs:
 
               private val listener = object : RecognitionListener {
                   override fun onPartialResults(partialResults: Bundle?) {
-                      if (matches(partialResults)) ring()
+                      val h = primero(partialResults)
+                      if (h.isNotEmpty()) report("Parcial: $h")
+                      if (matches(partialResults)) ring("parcial: $h")
                   }
                   override fun onResults(results: Bundle?) {
                       errorCount = 0
-                      if (matches(results)) ring() else restartSoon()
+                      val h = primero(results)
+                      if (h.isNotEmpty()) report("Oí: $h")
+                      if (matches(results)) ring("final: $h") else restartSoon()
                   }
                   override fun onError(error: Int) {
+                      if (error != 6 && error != 7) report("Error $error")
                       when (error) {
                           // 6 = silencio, 7 = nada reconocido: es normal, se reintenta
                           6, 7 -> { errorCount = 0; restartSoon() }
@@ -345,9 +385,10 @@ jobs:
 
               // ---------- Alarma ----------
 
-              private fun ring() {
+              private fun ring(why: String = "") {
                   if (ringing) return
                   ringing = true
+                  report("ALARMA por -> $why")
                   recognizer?.cancel()
                   unmuteBeep()
 
