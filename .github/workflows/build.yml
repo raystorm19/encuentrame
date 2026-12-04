@@ -121,7 +121,7 @@ jobs:
                       setPadding(48, 48, 48, 48)
                   }
                   val info = TextView(this).apply {
-                      text = "Activa la escucha y, cuando pierdas el teléfono, di:\n\n\"Moto moto\""
+                      text = "Activa la escucha y, cuando pierdas el teléfono, di:\n\n\"Merengue\""
                       textSize = 20f
                       gravity = Gravity.CENTER
                   }
@@ -281,10 +281,10 @@ jobs:
                   // Confianza mínima (0.0 a 1.0) para aceptar las palabras clave.
                   // Si se activa sola con otras palabras, súbela (0.85, 0.9).
                   // Si no se activa cuando la dices, bájala (0.5, 0.6).
-                  const val UMBRAL = 0.7
+                  const val UMBRAL = 0.6
 
                   // Frase que activa la alarma: palabras en minúsculas y SIN acentos, en orden.
-                  val FRASE = listOf("moto", "moto")
+                  val FRASE = listOf("merengue")
 
                   const val RING_MAX_MS = 120_000L  // la alarma se apaga sola a los 2 min
 
@@ -339,7 +339,7 @@ jobs:
                   )
                   return Notification.Builder(this, CHANNEL)
                       .setContentTitle("Encuéntrame está escuchando")
-                      .setContentText("Di \"moto moto\"")
+                      .setContentText("Di \"merengue\"")
                       .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                       .setOngoing(true)
                       .addAction(Notification.Action.Builder(null, "Detener sonido", pi(ACTION_STOP_RING)).build())
