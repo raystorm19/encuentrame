@@ -183,6 +183,7 @@ jobs:
           import android.speech.RecognitionListener
           import android.speech.RecognizerIntent
           import android.speech.SpeechRecognizer
+          import android.widget.Toast
           import java.text.Normalizer
 
           class FindService : Service() {
@@ -205,6 +206,8 @@ jobs:
               private var player: MediaPlayer? = null
               private var running = false
               private var ringing = false
+              private var muted = false
+              private var errorCount = 0
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -248,14 +251,36 @@ jobs:
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
 
+              // ---------- Silenciar el pitido de Google ----------
+
+              private fun muteBeep() {
+                  if (muted) return
+                  try {
+                      val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+                      muted = true
+                  } catch (e: Exception) { }
+              }
+
+              private fun unmuteBeep() {
+                  if (!muted) return
+                  try {
+                      val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                  } catch (e: Exception) { }
+                  muted = false
+              }
+
               // ---------- Reconocimiento de voz ----------
 
               private fun listen() {
                   if (!running || ringing) return
                   if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      Toast.makeText(this, "Este teléfono no tiene reconocimiento de voz", Toast.LENGTH_LONG).show()
                       stopSelf()
                       return
                   }
+                  muteBeep()
                   recognizer?.destroy()
                   recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                       setRecognitionListener(listener)
@@ -264,12 +289,11 @@ jobs:
                       putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                       putExtra(RecognizerIntent.EXTRA_LANGUAGE, LANGUAGE)
                       putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                      putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                   }
                   recognizer?.startListening(intent)
               }
 
-              private fun restartSoon(delay: Long = 600) {
+              private fun restartSoon(delay: Long = 400) {
                   handler.postDelayed({ listen() }, delay)
               }
 
@@ -287,11 +311,29 @@ jobs:
                       if (matches(partialResults)) ring()
                   }
                   override fun onResults(results: Bundle?) {
+                      errorCount = 0
                       if (matches(results)) ring() else restartSoon()
                   }
                   override fun onError(error: Int) {
-                      // 8 = ocupado, 7 = nada reconocido, 6 = silencio: se reintenta
-                      restartSoon(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1500 else 600)
+                      when (error) {
+                          // 6 = silencio, 7 = nada reconocido: es normal, se reintenta
+                          6, 7 -> { errorCount = 0; restartSoon() }
+                          // 9 = falta permiso de micrófono
+                          9 -> {
+                              Toast.makeText(this@FindService, "Falta el permiso del micrófono", Toast.LENGTH_LONG).show()
+                              stopSelf()
+                          }
+                          // 12 y 13 = idioma no disponible
+                          12, 13 -> {
+                              Toast.makeText(this@FindService, "Idioma no disponible para reconocer voz", Toast.LENGTH_LONG).show()
+                              stopSelf()
+                          }
+                          // cualquier otro error: espera cada vez más para no pitar sin parar
+                          else -> {
+                              errorCount++
+                              restartSoon(minOf(1000L * errorCount, 10_000L))
+                          }
+                      }
                   }
                   override fun onReadyForSpeech(params: Bundle?) {}
                   override fun onBeginningOfSpeech() {}
@@ -307,6 +349,7 @@ jobs:
                   if (ringing) return
                   ringing = true
                   recognizer?.cancel()
+                  unmuteBeep()
 
                   val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                   am.setStreamVolume(
@@ -321,7 +364,7 @@ jobs:
                               .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                               .build()
                       )
-                      setDataSource(this@FindService, RecordingUri())
+                      setDataSource(this@FindService, alarmUri())
                       isLooping = true
                       prepare()
                       start()
@@ -334,7 +377,7 @@ jobs:
                   handler.postDelayed({ stopRing() }, RING_MAX_MS)
               }
 
-              private fun RecordingUri() = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+              private fun alarmUri() = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
 
               private fun stopRing() {
                   if (!ringing) return
@@ -355,6 +398,7 @@ jobs:
                   player?.run { runCatching { stop() }; release() }
                   @Suppress("DEPRECATION")
                   (getSystemService(Context.VIBRATOR_SERVICE) as Vibrator).cancel()
+                  unmuteBeep()
                   super.onDestroy()
               }
           }
