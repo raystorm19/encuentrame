@@ -121,7 +121,7 @@ jobs:
                       setPadding(48, 48, 48, 48)
                   }
                   val info = TextView(this).apply {
-                      text = "Activa la escucha y, cuando pierdas el teléfono, di:\n\n\"¿Dónde estás?\"\n\no \"Encuéntrame\""
+                      text = "Activa la escucha y, cuando pierdas el teléfono, di:\n\n\"Moto moto\""
                       textSize = 20f
                       gravity = Gravity.CENTER
                   }
@@ -283,6 +283,9 @@ jobs:
                   // Si no se activa cuando la dices, bájala (0.5, 0.6).
                   const val UMBRAL = 0.7
 
+                  // Frase que activa la alarma: palabras en minúsculas y SIN acentos, en orden.
+                  val FRASE = listOf("moto", "moto")
+
                   const val RING_MAX_MS = 120_000L  // la alarma se apaga sola a los 2 min
 
                   // Registro que se muestra en pantalla para ver qué está pasando
@@ -336,7 +339,7 @@ jobs:
                   )
                   return Notification.Builder(this, CHANNEL)
                       .setContentTitle("Encuéntrame está escuchando")
-                      .setContentText("Di \"¿Dónde estás?\"")
+                      .setContentText("Di \"moto moto\"")
                       .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                       .setOngoing(true)
                       .addAction(Notification.Action.Builder(null, "Detener sonido", pi(ACTION_STOP_RING)).build())
@@ -421,12 +424,15 @@ jobs:
                       pal.add(norm(o.optString("word")))
                       conf.add(o.optDouble("conf", 0.0))
                   }
-                  for (i in pal.indices) {
-                      val ok = conf[i] >= UMBRAL
-                      val sig = i + 1 < pal.size
-                      if (pal[i] == "encuentrame" && ok) return true
-                      if (pal[i] == "encuentra" && ok && sig && pal[i + 1] == "me" && conf[i + 1] >= UMBRAL) return true
-                      if (pal[i] == "donde" && ok && sig && pal[i + 1] == "estas" && conf[i + 1] >= UMBRAL) return true
+                  for (i in 0..(pal.size - FRASE.size)) {
+                      var ok = true
+                      for (j in FRASE.indices) {
+                          if (pal[i + j] != FRASE[j] || conf[i + j] < UMBRAL) {
+                              ok = false
+                              break
+                          }
+                      }
+                      if (ok) return true
                   }
                   return false
               }
