@@ -43,14 +43,19 @@ jobs:
                   applicationId = "com.example.encuentrame"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
+                  ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
               kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("net.java.dev.jna:jna:5.13.0@aar")
+              implementation("com.alphacephei:vosk-android:0.3.47")
           }
           FIN_ARCHIVO_3
           mkdir -p app/src/main
@@ -61,11 +66,8 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
               <uses-permission android:name="android.permission.VIBRATE" />
-
-              <queries>
-                  <intent><action android:name="android.speech.RecognitionService" /></intent>
-              </queries>
 
               <application
                   android:label="Encuéntrame"
@@ -77,6 +79,12 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+                  <activity
+                      android:name=".AlarmaActivity"
+                      android:exported="false"
+                      android:showWhenLocked="true"
+                      android:turnScreenOn="true"
+                      android:launchMode="singleTop" />
                   <service
                       android:name=".FindService"
                       android:exported="false"
@@ -119,7 +127,11 @@ jobs:
                   }
                   val start = Button(this).apply {
                       text = "Activar escucha"
-                      setOnClickListener { pedirPermisosYEmpezar() }
+                      setOnClickListener { pedirPermisosYEmpezar(false) }
+                  }
+                  val prueba = Button(this).apply {
+                      text = "Probar alarma"
+                      setOnClickListener { pedirPermisosYEmpezar(true) }
                   }
                   val stop = Button(this).apply {
                       text = "Apagar"
@@ -133,6 +145,7 @@ jobs:
                   }
                   layout.addView(info)
                   layout.addView(start)
+                  layout.addView(prueba)
                   layout.addView(stop)
                   layout.addView(estado)
                   setContentView(layout)
@@ -149,7 +162,10 @@ jobs:
                   FindService.listenerUi = null
               }
 
-              private fun pedirPermisosYEmpezar() {
+              private var pruebaPendiente = false
+
+              private fun pedirPermisosYEmpezar(esPrueba: Boolean) {
+                  pruebaPendiente = esPrueba
                   val faltan = mutableListOf<String>()
                   if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
                       faltan.add(Manifest.permission.RECORD_AUDIO)
@@ -170,13 +186,60 @@ jobs:
               }
 
               private fun empezar() {
-                  startForegroundService(Intent(this, FindService::class.java))
-                  Toast.makeText(this, "Escuchando…", Toast.LENGTH_SHORT).show()
+                  val intent = Intent(this, FindService::class.java)
+                  if (pruebaPendiente) intent.action = FindService.ACTION_TEST
+                  startForegroundService(intent)
               }
           }
           FIN_ARCHIVO_5
           mkdir -p app/src/main/java/com/example/encuentrame
-          cat > app/src/main/java/com/example/encuentrame/FindService.kt <<'FIN_ARCHIVO_6'
+          cat > app/src/main/java/com/example/encuentrame/AlarmaActivity.kt <<'FIN_ARCHIVO_6'
+          package com.example.encuentrame
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class AlarmaActivity : Activity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(48, 48, 48, 48)
+                  }
+                  val titulo = TextView(this).apply {
+                      text = "¡Aquí estoy!"
+                      textSize = 34f
+                      gravity = Gravity.CENTER
+                  }
+                  val boton = Button(this).apply {
+                      text = "APAGAR ALARMA"
+                      textSize = 26f
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 600
+                      )
+                      setOnClickListener { apagar() }
+                  }
+                  layout.addView(titulo)
+                  layout.addView(boton)
+                  setContentView(layout)
+              }
+
+              private fun apagar() {
+                  startService(Intent(this, FindService::class.java).setAction(FindService.ACTION_STOP_RING))
+                  finish()
+              }
+          }
+          FIN_ARCHIVO_6
+          mkdir -p app/src/main/java/com/example/encuentrame
+          cat > app/src/main/java/com/example/encuentrame/FindService.kt <<'FIN_ARCHIVO_7'
           package com.example.encuentrame
 
           import android.app.Notification
@@ -192,16 +255,18 @@ jobs:
           import android.media.MediaPlayer
           import android.media.RingtoneManager
           import android.os.Build
-          import android.os.Bundle
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
           import android.os.VibrationEffect
           import android.os.Vibrator
-          import android.speech.RecognitionListener
-          import android.speech.RecognizerIntent
-          import android.speech.SpeechRecognizer
-          import android.widget.Toast
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import org.vosk.android.RecognitionListener
+          import org.vosk.android.SpeechService
+          import org.vosk.android.StorageService
+          import java.io.IOException
           import java.text.Normalizer
 
           class FindService : Service() {
@@ -209,13 +274,17 @@ jobs:
               companion object {
                   const val ACTION_STOP_RING = "stop_ring"
                   const val ACTION_QUIT = "quit"
+                  const val ACTION_TEST = "test"
                   const val CHANNEL = "encuentrame"
+                  const val CHANNEL_ALARM = "alarma"
 
-                  // Frases que activan la alarma (en minúsculas y SIN acentos).
-                  // Cámbialas por las que quieras.
-                  val KEYWORDS = listOf("donde estas", "encuentrame", "donde esta mi telefono")
+                  // Frases que activan la alarma (minúsculas y SIN acentos).
+                  val KEYWORDS = listOf("donde estas", "encuentrame")
 
-                  const val LANGUAGE = "es-MX"      // cámbialo si quieres: "es-ES", "es-AR"...
+                  // Frases que el reconocedor busca (con y sin acento) y "[unk]" para todo lo demás.
+                  const val GRAMMAR =
+                      "[\"donde estas\", \"dónde estás\", \"encuentrame\", \"encuéntrame\", \"[unk]\"]"
+
                   const val RING_MAX_MS = 120_000L  // la alarma se apaga sola a los 2 min
 
                   // Registro que se muestra en pantalla para ver qué está pasando
@@ -233,12 +302,11 @@ jobs:
               }
 
               private val handler = Handler(Looper.getMainLooper())
-              private var recognizer: SpeechRecognizer? = null
+              private var model: Model? = null
+              private var speech: SpeechService? = null
               private var player: MediaPlayer? = null
               private var running = false
               private var ringing = false
-              private var muted = false
-              private var errorCount = 0
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -255,8 +323,9 @@ jobs:
                   }
                   if (!running) {
                       running = true
-                      listen()
+                      cargarModelo()
                   }
+                  if (intent?.action == ACTION_TEST) ring("prueba")
                   return START_STICKY
               }
 
@@ -282,105 +351,74 @@ jobs:
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
 
-              // ---------- Silenciar el pitido de Google ----------
+              // ---------- Reconocimiento de voz (sin conexión, sin pitidos) ----------
 
-              private fun muteBeep() {
-                  if (muted) return
-                  try {
-                      val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                      am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
-                      muted = true
-                  } catch (e: Exception) { }
-              }
-
-              private fun unmuteBeep() {
-                  if (!muted) return
-                  try {
-                      val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                      am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
-                  } catch (e: Exception) { }
-                  muted = false
-              }
-
-              // ---------- Reconocimiento de voz ----------
-
-              private fun listen() {
-                  if (!running || ringing) return
-                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                      Toast.makeText(this, "Este teléfono no tiene reconocimiento de voz", Toast.LENGTH_LONG).show()
-                      stopSelf()
+              private fun cargarModelo() {
+                  if (model != null) {
+                      iniciarEscucha()
                       return
                   }
-                  muteBeep()
-                  report("Escuchando…")
-                  recognizer?.destroy()
-                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                      setRecognitionListener(listener)
-                  }
-                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, LANGUAGE)
-                      putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                  }
-                  recognizer?.startListening(intent)
+                  report("Cargando modelo de voz (la primera vez tarda)…")
+                  StorageService.unpack(
+                      this, "model-es", "model",
+                      { m: Model ->
+                          if (!running) {
+                              m.close()
+                          } else {
+                              model = m
+                              iniciarEscucha()
+                          }
+                      },
+                      { e: IOException -> report("No pude cargar el modelo: ${e.message}") }
+                  )
               }
 
-              private fun restartSoon(delay: Long = 400) {
-                  handler.postDelayed({ listen() }, delay)
+              private fun iniciarEscucha() {
+                  val m = model ?: return
+                  if (!running || speech != null) return
+                  try {
+                      val rec = Recognizer(m, 16000.0f, GRAMMAR)
+                      speech = SpeechService(rec, 16000.0f)
+                      speech?.startListening(listener)
+                      if (ringing) speech?.setPause(true)
+                      report("Escuchando…")
+                  } catch (e: Exception) {
+                      report("Error al iniciar: ${e.message}")
+                  }
               }
 
-              private fun primero(b: Bundle?): String =
-                  b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
-
-              private fun matches(b: Bundle?): Boolean {
-                  val list = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return false
-                  return list.any { raw ->
-                      val t = Normalizer.normalize(raw.lowercase(), Normalizer.Form.NFD)
-                          .replace(Regex("\\p{M}"), "")
-                      KEYWORDS.any { t.contains(it) }
+              private fun texto(json: String?, clave: String): String =
+                  try {
+                      JSONObject(json ?: "{}").optString(clave, "")
+                  } catch (e: Exception) {
+                      ""
                   }
+
+              private fun coincide(t: String): Boolean {
+                  val n = Normalizer.normalize(t.lowercase(), Normalizer.Form.NFD)
+                      .replace(Regex("\\p{M}"), "")
+                  return KEYWORDS.any { n.contains(it) }
               }
 
               private val listener = object : RecognitionListener {
-                  override fun onPartialResults(partialResults: Bundle?) {
-                      val h = primero(partialResults)
-                      if (h.isNotEmpty()) report("Parcial: $h")
-                      if (matches(partialResults)) ring("parcial: $h")
+                  override fun onPartialResult(hypothesis: String?) {
+                      val t = texto(hypothesis, "partial")
+                      if (coincide(t)) ring("parcial: $t")
                   }
-                  override fun onResults(results: Bundle?) {
-                      errorCount = 0
-                      val h = primero(results)
-                      if (h.isNotEmpty()) report("Oí: $h")
-                      if (matches(results)) ring("final: $h") else restartSoon()
+
+                  override fun onResult(hypothesis: String?) {
+                      val t = texto(hypothesis, "text")
+                      if (t.isNotEmpty() && t != "[unk]") report("Oí: $t")
+                      if (coincide(t)) ring("final: $t")
                   }
-                  override fun onError(error: Int) {
-                      if (error != 6 && error != 7) report("Error $error")
-                      when (error) {
-                          // 6 = silencio, 7 = nada reconocido: es normal, se reintenta
-                          6, 7 -> { errorCount = 0; restartSoon() }
-                          // 9 = falta permiso de micrófono
-                          9 -> {
-                              Toast.makeText(this@FindService, "Falta el permiso del micrófono", Toast.LENGTH_LONG).show()
-                              stopSelf()
-                          }
-                          // 12 y 13 = idioma no disponible
-                          12, 13 -> {
-                              Toast.makeText(this@FindService, "Idioma no disponible para reconocer voz", Toast.LENGTH_LONG).show()
-                              stopSelf()
-                          }
-                          // cualquier otro error: espera cada vez más para no pitar sin parar
-                          else -> {
-                              errorCount++
-                              restartSoon(minOf(1000L * errorCount, 10_000L))
-                          }
-                      }
+
+                  override fun onFinalResult(hypothesis: String?) {}
+
+                  override fun onError(exception: Exception?) {
+                      report("Error: ${exception?.message}")
                   }
-                  override fun onReadyForSpeech(params: Bundle?) {}
-                  override fun onBeginningOfSpeech() {}
-                  override fun onRmsChanged(rmsdB: Float) {}
-                  override fun onBufferReceived(buffer: ByteArray?) {}
-                  override fun onEndOfSpeech() {}
-                  override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                  override fun onTimeout() {}
               }
 
               // ---------- Alarma ----------
@@ -389,8 +427,7 @@ jobs:
                   if (ringing) return
                   ringing = true
                   report("ALARMA por -> $why")
-                  recognizer?.cancel()
-                  unmuteBeep()
+                  speech?.setPause(true)
 
                   val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                   am.setStreamVolume(
@@ -415,7 +452,32 @@ jobs:
                   val vib = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
                   vib.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 600, 400), 0))
 
+                  mostrarAvisoAlarma()
                   handler.postDelayed({ stopRing() }, RING_MAX_MS)
+              }
+
+              // Aviso grande con botón; en pantalla bloqueada abre una pantalla con "APAGAR ALARMA"
+              private fun mostrarAvisoAlarma() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL_ALARM, "Alarma", NotificationManager.IMPORTANCE_HIGH)
+                  )
+                  val abrir = PendingIntent.getActivity(
+                      this, 0,
+                      Intent(this, AlarmaActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val n = Notification.Builder(this, CHANNEL_ALARM)
+                      .setContentTitle("¡Aquí estoy!")
+                      .setContentText("Toca para apagar la alarma")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setCategory(Notification.CATEGORY_ALARM)
+                      .setContentIntent(abrir)
+                      .setFullScreenIntent(abrir, true)
+                      .setAutoCancel(true)
+                      .addAction(Notification.Action.Builder(null, "Lo encontré", pi(ACTION_STOP_RING)).build())
+                      .build()
+                  nm.notify(2, n)
               }
 
               private fun alarmUri() = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
@@ -428,22 +490,37 @@ jobs:
                   player = null
                   @Suppress("DEPRECATION")
                   (getSystemService(Context.VIBRATOR_SERVICE) as Vibrator).cancel()
-                  restartSoon(1000)
+                  getSystemService(NotificationManager::class.java).cancel(2)
+                  handler.postDelayed({ speech?.setPause(false) }, 1000)
               }
 
               override fun onDestroy() {
                   running = false
                   ringing = false
                   handler.removeCallbacksAndMessages(null)
-                  recognizer?.destroy()
+                  try { speech?.stop() } catch (e: Exception) { }
+                  try { speech?.shutdown() } catch (e: Exception) { }
+                  speech = null
+                  try { model?.close() } catch (e: Exception) { }
+                  model = null
                   player?.run { runCatching { stop() }; release() }
                   @Suppress("DEPRECATION")
                   (getSystemService(Context.VIBRATOR_SERVICE) as Vibrator).cancel()
-                  unmuteBeep()
+                  getSystemService(NotificationManager::class.java).cancel(2)
                   super.onDestroy()
               }
           }
-          FIN_ARCHIVO_6
+          FIN_ARCHIVO_7
+      - name: Descargar modelo de voz
+        run: |
+          mkdir -p proyecto/app/src/main/assets
+          cd proyecto/app/src/main/assets
+          curl -fL -o modelo.zip https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip
+          unzip -q modelo.zip
+          d=$(ls -d vosk-model-*/ | head -n1)
+          mv "$d" model-es
+          rm modelo.zip
+          echo "es-0.42" > model-es/uuid
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
