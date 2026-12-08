@@ -251,8 +251,11 @@ jobs:
           import android.content.Intent
           import android.content.pm.ServiceInfo
           import android.media.AudioAttributes
+          import android.media.AudioFormat
           import android.media.AudioManager
+          import android.media.AudioRecord
           import android.media.MediaPlayer
+          import android.media.MediaRecorder
           import android.media.RingtoneManager
           import android.os.Build
           import android.os.Handler
@@ -263,8 +266,6 @@ jobs:
           import org.json.JSONObject
           import org.vosk.Model
           import org.vosk.Recognizer
-          import org.vosk.android.RecognitionListener
-          import org.vosk.android.SpeechService
           import org.vosk.android.StorageService
           import java.io.IOException
           import java.text.Normalizer
@@ -278,13 +279,21 @@ jobs:
                   const val CHANNEL = "encuentrame"
                   const val CHANNEL_ALARM = "alarma"
 
-                  // Confianza mínima (0.0 a 1.0) para aceptar las palabras clave.
-                  // Si se activa sola con otras palabras, súbela (0.85, 0.9).
-                  // Si no se activa cuando la dices, bájala (0.5, 0.6).
-                  const val UMBRAL = 0.6
-
                   // Frase que activa la alarma: palabras en minúsculas y SIN acentos, en orden.
                   val FRASE = listOf("merengue")
+
+                  // Confianza mínima (0.0 a 1.0) cuando se confirma con el resultado final.
+                  const val UMBRAL = 0.6
+
+                  // Si es true, la alarma suena en cuanto se reconoce la palabra (más rápido).
+                  // Si se activa con otras palabras, ponlo en false (esperará a que termines de hablar).
+                  const val RAPIDO = true
+
+                  // AHORRO DE BATERÍA: solo se analiza el audio cuando hay sonido.
+                  // Volumen mínimo para considerar que alguien habla (0 a 32000).
+                  // Si no te oye desde lejos, bájalo (150). Si gasta mucha batería, súbelo (400).
+                  const val RUIDO_MIN = 250.0
+                  const val COLA_BLOQUES = 15  // sigue analizando 1.5 s después del último sonido
 
                   const val RING_MAX_MS = 120_000L  // la alarma se apaga sola a los 2 min
 
@@ -304,8 +313,9 @@ jobs:
 
               private val handler = Handler(Looper.getMainLooper())
               private var model: Model? = null
-              private var speech: SpeechService? = null
               private var rec: Recognizer? = null
+              private var hilo: Thread? = null
+              @Volatile private var activo = false
               private var ignorarHasta = 0L
               private var player: MediaPlayer? = null
               private var running = false
@@ -378,13 +388,15 @@ jobs:
 
               private fun iniciarEscucha() {
                   val m = model ?: return
-                  if (!running || speech != null || ringing) return
+                  if (!running || hilo != null || ringing) return
                   try {
                       val r = Recognizer(m, 16000.0f)
                       r.setWords(true)
                       rec = r
-                      speech = SpeechService(r, 16000.0f)
-                      speech?.startListening(listener)
+                      activo = true
+                      val t = Thread { bucle(r) }
+                      hilo = t
+                      t.start()
                       report("Escuchando…")
                   } catch (e: Exception) {
                       report("Error al iniciar: ${e.message}")
@@ -392,11 +404,80 @@ jobs:
               }
 
               private fun detenerEscucha() {
-                  try { speech?.stop() } catch (e: Exception) { }
-                  try { speech?.shutdown() } catch (e: Exception) { }
-                  speech = null
+                  activo = false
+                  try { hilo?.join(2000) } catch (e: Exception) { }
+                  hilo = null
                   try { rec?.close() } catch (e: Exception) { }
                   rec = null
+              }
+
+              // Lee el micrófono y SOLO analiza la voz cuando hay sonido (ahorra batería)
+              private fun bucle(r: Recognizer) {
+                  val minBuf = AudioRecord.getMinBufferSize(
+                      16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                  )
+                  val grab = try {
+                      AudioRecord(
+                          MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                          AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                          maxOf(minBuf, 8000)
+                      )
+                  } catch (e: Exception) {
+                      handler.post { report("No pude abrir el micrófono: ${e.message}") }
+                      return
+                  }
+                  if (grab.state != AudioRecord.STATE_INITIALIZED) {
+                      grab.release()
+                      handler.post { report("No pude abrir el micrófono") }
+                      return
+                  }
+                  grab.startRecording()
+
+                  val buf = ShortArray(1600)  // 0.1 segundos
+                  val previos = ArrayDeque<ShortArray>()
+                  var cola = 0
+                  var hablando = false
+
+                  while (activo) {
+                      val n = grab.read(buf, 0, buf.size)
+                      if (n < 0) break
+                      if (n == 0) continue
+
+                      var suma = 0.0
+                      for (i in 0 until n) {
+                          val v = buf[i].toDouble()
+                          suma += v * v
+                      }
+                      val rms = Math.sqrt(suma / n)
+                      if (rms >= RUIDO_MIN) cola = COLA_BLOQUES
+
+                      if (cola > 0) {
+                          if (!hablando) {
+                              hablando = true
+                              for (p in previos) r.acceptWaveForm(p, p.size)
+                              previos.clear()
+                          }
+                          cola--
+                          if (r.acceptWaveForm(buf, n)) {
+                              val j = r.result
+                              handler.post { alFinal(j) }
+                          } else if (RAPIDO) {
+                              val p = r.partialResult
+                              handler.post { alParcial(p) }
+                          }
+                      } else {
+                          if (hablando) {
+                              val j = r.finalResult
+                              r.reset()
+                              hablando = false
+                              handler.post { alFinal(j) }
+                          }
+                          previos.addLast(buf.copyOf(n))
+                          while (previos.size > 2) previos.removeFirst()
+                      }
+                  }
+                  try { grab.stop() } catch (e: Exception) { }
+                  grab.release()
               }
 
               private fun texto(json: String?, clave: String): String =
@@ -409,7 +490,23 @@ jobs:
               private fun norm(s: String): String =
                   Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD).replace(Regex("\\p{M}"), "")
 
-              // Solo cuenta si las palabras clave se oyen completas y con buena confianza
+              // Resultado parcial: solo el texto (rápido)
+              private fun coincideTexto(t: String): Boolean {
+                  val pal = norm(t).split(" ").filter { it.isNotEmpty() }
+                  for (i in 0..(pal.size - FRASE.size)) {
+                      var ok = true
+                      for (j in FRASE.indices) {
+                          if (pal[i + j] != FRASE[j]) {
+                              ok = false
+                              break
+                          }
+                      }
+                      if (ok) return true
+                  }
+                  return false
+              }
+
+              // Resultado final: además exige buena confianza en cada palabra
               private fun coincide(json: String?): Boolean {
                   val arr = try {
                       JSONObject(json ?: "{}").optJSONArray("result")
@@ -437,22 +534,15 @@ jobs:
                   return false
               }
 
-              private val listener = object : RecognitionListener {
-                  override fun onPartialResult(hypothesis: String?) {}
+              private fun alParcial(json: String?) {
+                  val t = texto(json, "partial")
+                  if (t.isNotEmpty() && coincideTexto(t)) ring("parcial: $t")
+              }
 
-                  override fun onResult(hypothesis: String?) {
-                      val t = texto(hypothesis, "text")
-                      if (t.isNotEmpty()) report("Oí: $t")
-                      if (coincide(hypothesis)) ring("final: $t")
-                  }
-
-                  override fun onFinalResult(hypothesis: String?) {}
-
-                  override fun onError(exception: Exception?) {
-                      report("Error: ${exception?.message}")
-                  }
-
-                  override fun onTimeout() {}
+              private fun alFinal(json: String?) {
+                  val t = texto(json, "text")
+                  if (t.isNotEmpty()) report("Oí: $t")
+                  if (coincide(json)) ring("final: $t")
               }
 
               // ---------- Alarma ----------
