@@ -149,6 +149,9 @@ jobs:
                   layout.addView(stop)
                   layout.addView(estado)
                   setContentView(layout)
+
+                  // Si venimos del aviso "Encuéntrame se detuvo", activa la escucha de inmediato
+                  if (intent.getBooleanExtra("auto", false)) pedirPermisosYEmpezar(false)
               }
 
               override fun onResume() {
@@ -278,6 +281,7 @@ jobs:
                   const val ACTION_TEST = "test"
                   const val CHANNEL = "encuentrame"
                   const val CHANNEL_ALARM = "alarma"
+                  const val CHANNEL_AVISO = "aviso"
 
                   // Frase que activa la alarma: palabras en minúsculas y SIN acentos, en orden.
                   val FRASE = listOf("merengue")
@@ -316,24 +320,61 @@ jobs:
               private var rec: Recognizer? = null
               private var hilo: Thread? = null
               @Volatile private var activo = false
+              @Volatile private var ultimoAudio = 0L
               private var ignorarHasta = 0L
               private var player: MediaPlayer? = null
               private var running = false
               private var ringing = false
 
+              // Vigilante: cada 10 s comprueba que el micrófono siga funcionando y lo reinicia si se cayó
+              private val vigilante = object : Runnable {
+                  override fun run() {
+                      if (running && !ringing && model != null) {
+                          val h = hilo
+                          if (h == null || !h.isAlive) {
+                              report("Micrófono reiniciado")
+                              detenerEscucha()
+                              iniciarEscucha()
+                          } else if (System.currentTimeMillis() - ultimoAudio > 15_000) {
+                              report("Micrófono sin señal, reiniciando…")
+                              detenerEscucha()
+                              iniciarEscucha()
+                          }
+                      }
+                      handler.postDelayed(this, 10_000)
+                  }
+              }
+
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  when (intent?.action) {
+                  if (intent == null) {
+                      // Android cerró la app y reinició el servicio: así ya no deja usar el micrófono.
+                      // Avisamos para que con un toque se vuelva a activar.
+                      avisoReactivar()
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  when (intent.action) {
                       ACTION_STOP_RING -> { stopRing(); return START_STICKY }
                       ACTION_QUIT -> { stopSelf(); return START_NOT_STICKY }
                   }
                   val notif = buildNotification()
-                  if (Build.VERSION.SDK_INT >= 29) {
-                      startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-                  } else {
-                      startForeground(1, notif)
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                      } else {
+                          startForeground(1, notif)
+                      }
+                  } catch (e: Exception) {
+                      report("No pude iniciar: ${e.message}")
+                      avisoReactivar()
+                      stopSelf()
+                      return START_NOT_STICKY
                   }
+                  getSystemService(NotificationManager::class.java).cancel(3)
+                  handler.removeCallbacks(vigilante)
+                  handler.postDelayed(vigilante, 10_000)
                   if (!running) {
                       running = true
                       cargarModelo()
@@ -355,6 +396,29 @@ jobs:
                       .addAction(Notification.Action.Builder(null, "Detener sonido", pi(ACTION_STOP_RING)).build())
                       .addAction(Notification.Action.Builder(null, "Apagar", pi(ACTION_QUIT)).build())
                       .build()
+              }
+
+              // Aviso: "se detuvo, toca para reactivar" (abre la app y activa la escucha sola)
+              private fun avisoReactivar() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL_AVISO, "Avisos", NotificationManager.IMPORTANCE_DEFAULT)
+                  )
+                  val abrir = PendingIntent.getActivity(
+                      this, 1,
+                      Intent(this, MainActivity::class.java)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                          .putExtra("auto", true),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val n = Notification.Builder(this, CHANNEL_AVISO)
+                      .setContentTitle("Encuéntrame se detuvo")
+                      .setContentText("Toca para volver a activar la escucha")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentIntent(abrir)
+                      .setAutoCancel(true)
+                      .build()
+                  nm.notify(3, n)
               }
 
               private fun pi(action: String): PendingIntent =
@@ -394,6 +458,7 @@ jobs:
                       r.setWords(true)
                       rec = r
                       activo = true
+                      ultimoAudio = System.currentTimeMillis()
                       val t = Thread { bucle(r) }
                       hilo = t
                       t.start()
@@ -405,10 +470,14 @@ jobs:
 
               private fun detenerEscucha() {
                   activo = false
-                  try { hilo?.join(2000) } catch (e: Exception) { }
+                  val h = hilo
+                  try { h?.join(2000) } catch (e: Exception) { }
                   hilo = null
-                  try { rec?.close() } catch (e: Exception) { }
+                  val r = rec
                   rec = null
+                  if (h == null || !h.isAlive) {
+                      try { r?.close() } catch (e: Exception) { }
+                  }
               }
 
               // Lee el micrófono y SOLO analiza la voz cuando hay sonido (ahorra batería)
@@ -442,6 +511,7 @@ jobs:
                       val n = grab.read(buf, 0, buf.size)
                       if (n < 0) break
                       if (n == 0) continue
+                      ultimoAudio = System.currentTimeMillis()
 
                       var suma = 0.0
                       for (i in 0 until n) {
@@ -557,7 +627,7 @@ jobs:
                   val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                   am.setStreamVolume(
                       AudioManager.STREAM_ALARM,
-                      am.getStreamMaxVolume(AudioManager.STREAM_ALARM) / 2, 0
+                      am.getStreamMaxVolume(AudioManager.STREAM_ALARM) * 3 / 4, 0
                   )
 
                   player = MediaPlayer().apply {
@@ -618,6 +688,8 @@ jobs:
                   getSystemService(NotificationManager::class.java).cancel(2)
                   ignorarHasta = System.currentTimeMillis() + 3000
                   handler.postDelayed({ iniciarEscucha() }, 1500)
+                  handler.removeCallbacks(vigilante)
+                  handler.postDelayed(vigilante, 10_000)
               }
 
               override fun onDestroy() {
